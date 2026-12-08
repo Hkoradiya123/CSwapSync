@@ -72,7 +72,9 @@ def cmd_status(app: App) -> int:
     print(f"last push (UTC)   : {app.state.get('last_push_utc')}")
     local = sorted(app.paths.backups_dir.glob("*.age"))
     print(f"local backups     : {len(local)}")
-    busy = app.adapter.busy_reasons()
+    # Same check pull/restore applies, so status never says "no" right before
+    # 'pull --yes' refuses (push only needs the cswap/refresh/lock part).
+    busy = app.adapter.busy_reasons(require_claude_stopped=True)
     print(f"cswap busy        : {'; '.join(busy) if busy else 'no'}")
     try:
         mgr = app.manager()

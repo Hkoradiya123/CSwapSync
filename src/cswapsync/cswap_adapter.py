@@ -13,6 +13,8 @@ pipe to/from cswap. They are never written to disk and never logged.
 """
 from __future__ import annotations
 
+import csv
+import io
 import json
 import os
 import subprocess
@@ -165,10 +167,14 @@ class CswapAdapter:
     def busy_reasons(self, require_claude_stopped: bool = False) -> list[str]:
         reasons: list[str] = []
         procs = _process_names()
-        if any(_is_cswap_process(argv) for _, argv in procs):
+        if any(_is_cswap_process(argv) for _, _, argv in procs):
             reasons.append("a cswap process (tui/watch/auto/switch) is running")
-        if require_claude_stopped and any(name == "claude" for name, _ in procs):
-            reasons.append("Claude Code is running (close it before restoring)")
+        if require_claude_stopped:
+            pids = [pid for pid, name, argv in procs
+                    if name == "claude" and not _is_headless_claude(pid, argv)]
+            if pids:
+                reasons.append(f"Claude Code is running (pid {', '.join(map(str, pids))}; "
+                               f"close it before restoring)")
         if not self.inside_refresh_unit and self.refresh_state() in BUSY_REFRESH_STATES:
             reasons.append(f"{self.refresh_service} is running")
         if self._cswap_lock_held():
@@ -182,7 +188,19 @@ class CswapAdapter:
 
     def _cswap_lock_held(self) -> bool:
         lock = self.data_dir / ".lock"
-        if IS_WINDOWS or not lock.exists():
+        if not lock.exists():
+            return False
+        if IS_WINDOWS:
+            # cswap's FileLock takes msvcrt.LK_NBLCK on byte 0 of this file.
+            import msvcrt
+            with open(lock, "a") as fh:
+                fh.seek(0)
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    return True
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
             return False
         import fcntl
         with open(lock, "a") as fh:
@@ -220,19 +238,51 @@ def _is_cswap_process(argv: list[str]) -> bool:
     return any(Path(a).name in CSWAP_EXECUTABLES for a in argv[:2])
 
 
-def _process_names() -> list[tuple[str, list[str]]]:
-    """(comm, argv) for every other process. Linux /proc; Windows tasklist."""
+HEADLESS_ENTRYPOINTS = {"sdk-cli", "sdk-ts", "sdk-py"}
+
+
+def _claude_sessions_dir() -> Path:
+    base = os.environ.get("CLAUDE_CONFIG_DIR")
+    return (Path(base).expanduser() if base else Path.home() / ".claude") / "sessions"
+
+
+def _is_headless_claude(pid: int, argv: list[str]) -> bool:
+    """True for a background Agent-SDK claude (e.g. the claude-mem worker's),
+    which never touches the live login the way an interactive session does.
+
+    Evidence, either is enough: the argv flag SDK hosts pass, or the session
+    record Claude Code writes to ``~/.claude/sessions/<pid>.json``. Anything
+    unproven counts as interactive, so a real session is never ignored.
+    """
+    if "--no-session-persistence" in argv:
+        return True
+    try:
+        record = json.loads((_claude_sessions_dir() / f"{pid}.json").read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(record, dict) and record.get("pid") == pid \
+        and record.get("entrypoint") in HEADLESS_ENTRYPOINTS
+
+
+def _process_names() -> list[tuple[int, str, list[str]]]:
+    """(pid, comm, argv) for every other process. Linux /proc; Windows tasklist.
+
+    tasklist gives no command line, so on Windows argv is just the name and
+    headless detection relies on the session records.
+    """
     me = os.getpid()
-    out: list[tuple[str, list[str]]] = []
+    out: list[tuple[int, str, list[str]]] = []
     if IS_WINDOWS:
         try:
             raw = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True,
                                  timeout=15, check=False).stdout.decode(errors="replace")
         except (OSError, subprocess.TimeoutExpired):
             return out
-        for line in raw.splitlines():
-            name = line.split(",")[0].strip('"').lower().removesuffix(".exe")
-            out.append((name, [name]))
+        for row in csv.reader(io.StringIO(raw)):
+            if len(row) < 2 or not row[1].isdigit():
+                continue
+            name = row[0].lower().removesuffix(".exe")
+            out.append((int(row[1]), name, [name]))
         return out
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit() or int(entry.name) in (me, os.getppid()):
@@ -242,5 +292,5 @@ def _process_names() -> list[tuple[str, list[str]]]:
             argv = (entry / "cmdline").read_bytes().decode(errors="replace").split("\0")
         except OSError:
             continue
-        out.append((comm, [a for a in argv if a]))
+        out.append((int(entry.name), comm, [a for a in argv if a]))
     return out

@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 
@@ -226,7 +227,7 @@ def test_restore_refused_while_cswap_busy(pair, monkeypatch):
     dell, hp = pair
     first_push(dell)
     monkeypatch.setattr(cswap_adapter, "_process_names",
-                        lambda: [("python3", ["/usr/bin/python3", "/home/x/.local/bin/cswap", "tui"])])
+                        lambda: [(11, "python3", ["/usr/bin/python3", "/home/x/.local/bin/cswap", "tui"])])
     with pytest.raises(CswapBusyError):
         hp.mgr.pull(apply=True, accept_cloud=True)
 
@@ -236,8 +237,9 @@ def test_restore_refused_while_claude_running(pair, monkeypatch):
     dell, hp = pair
     first_push(dell)
     hp.cswap.set_tag("hp-local")
-    monkeypatch.setattr(cswap_adapter, "_process_names", lambda: [("claude", ["claude"])])
-    with pytest.raises(CswapBusyError, match="Claude Code"):
+    monkeypatch.setattr(cswap_adapter, "_claude_sessions_dir", lambda: Path("/nonexistent"))
+    monkeypatch.setattr(cswap_adapter, "_process_names", lambda: [(12, "claude", ["claude"])])
+    with pytest.raises(CswapBusyError, match="Claude Code is running \\(pid 12"):
         hp.mgr.pull(apply=True, accept_cloud=True)
     assert not any(c[:1] == ["import"] for c in hp.cswap.calls)
 
@@ -246,8 +248,75 @@ def test_own_cswapsync_wrapper_not_detected_as_busy(pair, monkeypatch):
     from cswapsync import cswap_adapter
     dell, _ = pair
     monkeypatch.setattr(cswap_adapter, "_process_names",
-                        lambda: [("bash", ["bash", "/home/x/.local/bin/cswapsync", "push"])])
+                        lambda: [(13, "bash", ["bash", "/home/x/.local/bin/cswapsync", "push"])])
     assert dell.adapter.busy_reasons() == []
+
+
+def _write_session(sessions: Path, pid: int, entrypoint: str) -> None:
+    sessions.mkdir(parents=True, exist_ok=True)
+    (sessions / f"{pid}.json").write_text(json.dumps(
+        {"pid": pid, "kind": "interactive", "entrypoint": entrypoint}))
+
+
+def test_restore_ignores_headless_sdk_claude(pair, monkeypatch, tmp_path):
+    """claude-mem's background SDK workers must not deadlock pull --yes."""
+    from cswapsync import cswap_adapter
+    dell, hp = pair
+    first_push(dell)
+    hp.cswap.set_tag("hp-local")
+    sessions = tmp_path / "sessions"
+    _write_session(sessions, 21, "sdk-cli")  # Windows: name only, record proves SDK
+    monkeypatch.setattr(cswap_adapter, "_claude_sessions_dir", lambda: sessions)
+    monkeypatch.setattr(cswap_adapter, "_process_names", lambda: [
+        (21, "claude", ["claude"]),
+        (22, "claude", ["claude", "--output-format", "stream-json",
+                        "--no-session-persistence"]),
+    ])
+    assert hp.adapter.busy_reasons(require_claude_stopped=True) == []
+    hp.mgr.pull(apply=True, accept_cloud=True)
+    assert any(c[:1] == ["import"] for c in hp.cswap.calls)
+
+
+def test_restore_still_blocked_by_interactive_claude_beside_sdk(pair, monkeypatch, tmp_path):
+    from cswapsync import cswap_adapter
+    dell, hp = pair
+    first_push(dell)
+    hp.cswap.set_tag("hp-local")
+    sessions = tmp_path / "sessions"
+    _write_session(sessions, 21, "sdk-ts")
+    _write_session(sessions, 31, "cli")
+    monkeypatch.setattr(cswap_adapter, "_claude_sessions_dir", lambda: sessions)
+    monkeypatch.setattr(cswap_adapter, "_process_names", lambda: [
+        (21, "claude", ["claude"]), (31, "claude", ["claude"]), (32, "claude", ["claude"]),
+    ])
+    with pytest.raises(CswapBusyError, match=r"pid 31, 32;"):
+        hp.mgr.pull(apply=True, accept_cloud=True)
+    assert not any(c[:1] == ["import"] for c in hp.cswap.calls)
+
+
+def test_stale_session_record_for_other_pid_is_not_trusted(monkeypatch, tmp_path):
+    from cswapsync import cswap_adapter
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    (sessions / "41.json").write_text(json.dumps({"pid": 99, "entrypoint": "sdk-cli"}))
+    monkeypatch.setattr(cswap_adapter, "_claude_sessions_dir", lambda: sessions)
+    assert not cswap_adapter._is_headless_claude(41, ["claude"])
+
+
+def test_status_reports_claude_like_pull_does(pair, monkeypatch, capsys):
+    from cswapsync import cli, cswap_adapter
+    _, hp = pair
+    monkeypatch.setattr(cswap_adapter, "_claude_sessions_dir", lambda: Path("/nonexistent"))
+    monkeypatch.setattr(cswap_adapter, "_process_names", lambda: [(51, "claude", ["claude"])])
+
+    class App:  # only what cmd_status reads; manager() failure path prints "unavailable"
+        device, config, state, paths, adapter, keys = (
+            hp.device, hp.config, hp.mgr.state, hp.paths, hp.adapter, hp.keys)
+
+        def manager(self):
+            raise SyncError("offline in test")
+    cli.cmd_status(App())
+    assert "cswap busy        : Claude Code is running (pid 51" in capsys.readouterr().out
 
 
 def test_restore_specific_cloud_revision(pair):
