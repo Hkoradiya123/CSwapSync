@@ -343,3 +343,32 @@ def test_newly_trusted_device_forces_reencrypted_push(make_device, drive_service
     m2 = dell.mgr.push()
     assert m2 is not None and m2.recipients == ["dell-ubuntu", "hp-win10"]
     assert hp.mgr.fetch_cloud(hp.mgr.cloud_manifest()).summary.account_count == 2
+
+
+def test_windows_cim_command_line_exposes_chrome_native_host(monkeypatch, tmp_path):
+    """PID 9288 on hp-win10: Chrome's native host claude.exe has no session record."""
+    from cswapsync import cswap_adapter
+    from cswapsync.cswap_adapter import CswapAdapter
+    raw = json.dumps([
+        {"ProcessId": 9288, "Name": "claude.exe", "CommandLine":
+         '"C:\\Users\\k\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai'
+         '\\claude-code\\bin\\claude.exe" --chrome-native-host'},
+        {"ProcessId": 4, "Name": "System", "CommandLine": None},
+    ])
+    procs = cswap_adapter._parse_cim_processes(raw)
+    assert procs[0][0] == 9288 and procs[0][1] == "claude"
+    assert procs[0][2][-1] == "--chrome-native-host"
+    assert procs[1] == (4, "system", ["system"])
+    monkeypatch.setattr(cswap_adapter, "_claude_sessions_dir", lambda: tmp_path)
+    monkeypatch.setattr(cswap_adapter, "_process_names", lambda: procs)
+    adapter = CswapAdapter("cswap", "svc", data_dir=tmp_path, runner=lambda *a, **k: None)
+    monkeypatch.setattr(adapter, "refresh_state", lambda: "inactive")
+    assert adapter.busy_reasons(require_claude_stopped=True) == []
+
+
+def test_windows_cim_single_object_and_garbage():
+    from cswapsync import cswap_adapter
+    one = cswap_adapter._parse_cim_processes(
+        json.dumps({"ProcessId": 7, "Name": "claude.exe", "CommandLine": "claude.exe"}))
+    assert one == [(7, "claude", ["claude.exe"])]
+    assert cswap_adapter._parse_cim_processes("not json") is None

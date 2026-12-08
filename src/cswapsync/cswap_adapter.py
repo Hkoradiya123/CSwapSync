@@ -17,6 +17,7 @@ import csv
 import io
 import json
 import os
+import shlex
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -239,6 +240,9 @@ def _is_cswap_process(argv: list[str]) -> bool:
 
 
 HEADLESS_ENTRYPOINTS = {"sdk-cli", "sdk-ts", "sdk-py"}
+# argv flags of claude processes that are not a user session: Agent-SDK hosts,
+# and the Chrome extension's native-messaging bridge (writes no session record).
+HELPER_FLAGS = {"--no-session-persistence", "--chrome-native-host"}
 
 
 def _claude_sessions_dir() -> Path:
@@ -254,7 +258,7 @@ def _is_headless_claude(pid: int, argv: list[str]) -> bool:
     record Claude Code writes to ``~/.claude/sessions/<pid>.json``. Anything
     unproven counts as interactive, so a real session is never ignored.
     """
-    if "--no-session-persistence" in argv:
+    if HELPER_FLAGS.intersection(argv):
         return True
     try:
         record = json.loads((_claude_sessions_dir() / f"{pid}.json").read_text())
@@ -265,14 +269,17 @@ def _is_headless_claude(pid: int, argv: list[str]) -> bool:
 
 
 def _process_names() -> list[tuple[int, str, list[str]]]:
-    """(pid, comm, argv) for every other process. Linux /proc; Windows tasklist.
+    """(pid, comm, argv) for every other process. Linux /proc; Windows CIM.
 
-    tasklist gives no command line, so on Windows argv is just the name and
-    headless detection relies on the session records.
+    On Windows argv comes from Win32_Process.CommandLine; if PowerShell/CIM is
+    unavailable, tasklist is the fallback (name only, so helper flags are unseen).
     """
     me = os.getpid()
     out: list[tuple[int, str, list[str]]] = []
     if IS_WINDOWS:
+        procs = _windows_processes_cim()
+        if procs is not None:
+            return procs
         try:
             raw = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True,
                                  timeout=15, check=False).stdout.decode(errors="replace")
@@ -293,4 +300,41 @@ def _process_names() -> list[tuple[int, str, list[str]]]:
         except OSError:
             continue
         out.append((int(entry.name), comm, [a for a in argv if a]))
+    return out
+
+
+_CIM_QUERY = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+              "Get-CimInstance Win32_Process | Select-Object ProcessId,Name,CommandLine "
+              "| ConvertTo-Json -Compress")
+
+
+def _windows_processes_cim() -> list[tuple[int, str, list[str]]] | None:
+    try:
+        proc = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                               _CIM_QUERY], capture_output=True, timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return _parse_cim_processes(proc.stdout.decode("utf-8", errors="replace"))
+
+
+def _parse_cim_processes(raw: str) -> list[tuple[int, str, list[str]]] | None:
+    """Parse ConvertTo-Json output (an object when only one process matched)."""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    rows = [data] if isinstance(data, dict) else data
+    if not isinstance(rows, list):
+        return None
+    out: list[tuple[int, str, list[str]]] = []
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("ProcessId"), int):
+            continue
+        name = str(row.get("Name") or "").lower().removesuffix(".exe")
+        cmdline = row.get("CommandLine")
+        argv = [a.strip('"') for a in shlex.split(cmdline, posix=False)] \
+            if isinstance(cmdline, str) and cmdline.strip() else [name]
+        out.append((row["ProcessId"], name, argv))
     return out
